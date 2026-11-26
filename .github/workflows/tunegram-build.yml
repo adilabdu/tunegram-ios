@@ -1,0 +1,235 @@
+# Tunegram: iOS Simulator build in GitHub Actions.
+#
+# Builds Telegram-iOS for the arm64 iOS Simulator with our identity (bundle id, api_id/api_hash
+# from repo secrets) and uploads the .app as an AES-256 encrypted zip, because artifacts of a
+# public repo can be downloaded by anyone and the app embeds our API credentials.
+# Decrypt and run it locally with scripts/run-ios-sim.sh in the main Tunegram repo.
+#
+# Matrix:
+#   master  - this branch (the fork's own code), built with the runner's Xcode and
+#             --overrideXcodeVersion when versions.json pins an Xcode the runner lacks.
+#   upstream - TelegramMessenger/Telegram-iOS at `upstream_ref` (default release-13.0.0,
+#             the last release pinned to Xcode 26.6). The artifact is named after the ref.
+
+name: Tunegram iOS Simulator build
+
+on:
+  push:
+    branches: [ tunegram ]
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'TelegramMessenger/Telegram-iOS ref (tag, branch or commit) built next to this branch'
+        required: false
+        default: 'release-13.0.0'
+
+concurrency:
+  group: tunegram-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: sim (${{ matrix.variant }})
+    runs-on: macos-26
+    timeout-minutes: 350
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: master
+            repository: ${{ github.repository }}
+            ref: ${{ github.sha }}
+            xcode: '26.6'
+            experimental: true
+          - variant: upstream
+            repository: TelegramMessenger/Telegram-iOS
+            ref: ${{ inputs.upstream_ref || 'release-13.0.0' }}
+            xcode: '26.6'
+            experimental: false
+
+    env:
+      BUNDLE_ID: app.tunegram.ios
+      URL_SCHEME: tunegram
+      # Placeholder team: simulator builds are ad-hoc signed with provisioning profiles disabled.
+      TEAM_ID: C67CF9S4VU
+
+    steps:
+      - name: Variant label
+        id: meta
+        env:
+          VARIANT: ${{ matrix.variant }}
+          SRC_REPO: ${{ matrix.repository }}
+          SRC_REF: ${{ matrix.ref }}
+        run: |
+          if [ "$VARIANT" = "upstream" ]; then
+            label="$(printf '%s' "$SRC_REF" | sed -e 's/^release-//' -e 's/[^A-Za-z0-9._-]/-/g')"
+          else
+            label="$VARIANT"
+          fi
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+          echo "Building $SRC_REPO@$SRC_REF as tunegram-ios-sim-$label"
+
+      - name: Disk and machine before cleanup
+        run: |
+          df -h /
+          sysctl -n hw.ncpu hw.memsize
+          sw_vers
+          ls -la /Applications | grep -i xcode || true
+          xcrun simctl runtime list || true
+
+      - name: Select Xcode and free disk space
+        run: |
+          set -euo pipefail
+          XCODE_APP="$(ls -d /Applications/Xcode_${{ matrix.xcode }}*.app | head -1)"
+          KEEP="$(cd "$XCODE_APP" && pwd -P)"
+          echo "Using $XCODE_APP ($KEEP)"
+          sudo xcode-select -s "$KEEP/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version
+          for app in /Applications/Xcode*.app; do
+            real="$(cd "$app" && pwd -P)"
+            [ "$real" = "$KEEP" ] && continue
+            if [ -L "$app" ]; then sudo rm -f "$app"; else sudo rm -rf "$app" & fi
+          done
+          sudo rm -rf "$HOME/Library/Android" /usr/local/share/dotnet "$HOME/.dotnet" "$HOME/.ghcup" \
+            /usr/local/lib/node_modules "$HOME/hostedtoolcache/CodeQL" /opt/hostedtoolcache/CodeQL \
+            /Library/Frameworks/Mono.framework "$HOME/Library/Caches/Homebrew" &
+          # Simulator runtimes for platforms we never build for.
+          xcrun simctl runtime list -j > "$RUNNER_TEMP/runtimes.json" 2>/dev/null || echo '{}' > "$RUNNER_TEMP/runtimes.json"
+          python3 - "$RUNNER_TEMP/runtimes.json" <<'EOF' | while read -r rid; do xcrun simctl runtime delete "$rid" || true; done
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          for rid, rt in data.items():
+              plat = rt.get('platformIdentifier', '')
+              if any(p in plat for p in ('appletv', 'xr', 'vision')):
+                  print(rid)
+          EOF
+          wait
+          df -h /
+
+      - name: Checkout source
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Fetch submodules
+        run: |
+          set -euo pipefail
+          # Relative submodule URLs (e.g. ../tgcalls.git) resolve against the checked-out repo's
+          # owner; in the fork that repo does not exist, so point them at TelegramMessenger.
+          git config -f .gitmodules --get-regexp '^submodule\..*\.url$' | while read -r key url; do
+            case "$url" in
+              ../*)
+                name="${key#submodule.}"; name="${name%.url}"
+                git config "submodule.${name}.url" "https://github.com/TelegramMessenger/${url#../}"
+                ;;
+            esac
+          done
+          git submodule update --init --recursive --depth 1 --jobs 8
+          git submodule status --recursive | head -50
+          cat versions.json
+          df -h /
+
+      - name: Write build configuration
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/tunegram-configuration.json" <<'EOF'
+          import json, os, sys
+          cfg = {
+              "bundle_id": os.environ["BUNDLE_ID"],
+              "api_id": os.environ["TG_API_ID"],
+              "api_hash": os.environ["TG_API_HASH"],
+              "team_id": os.environ["TEAM_ID"],
+              "app_center_id": "0",
+              "is_internal_build": "true",
+              "is_appstore_build": "false",
+              "appstore_id": "0",
+              "app_specific_url_scheme": os.environ["URL_SCHEME"],
+              "premium_iap_product_id": "",
+              "enable_siri": False,
+              "enable_icloud": False,
+          }
+          if not cfg["api_id"] or not cfg["api_hash"]:
+              sys.exit("TG_API_ID / TG_API_HASH secrets are missing")
+          with open(sys.argv[1], "w") as f:
+              json.dump(cfg, f, indent=2)
+          EOF
+          # Extra Bazel flags go through the home bazelrc (Make.py's --bazelArguments is a no-op).
+          cat > "$HOME/.bazelrc" <<'EOF'
+          build --//Telegram:disableProvisioningProfiles
+          build --jobs=3
+          build --show_progress_rate_limit=60
+          build --color=no --curses=no
+          EOF
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          ( while true; do
+              { date; df -h / | tail -1; memory_pressure | tail -1; } >> "$RUNNER_TEMP/resources.log" 2>&1
+              sleep 120
+            done ) &
+          START=$(date +%s)
+          python3 -u build-system/Make/Make.py \
+            --overrideXcodeVersion \
+            build \
+            --configurationPath="$RUNNER_TEMP/tunegram-configuration.json" \
+            --xcodeManagedCodesigning \
+            --buildNumber="${{ github.run_number }}" \
+            --configuration=debug_sim_arm64
+          echo "Build took $(( ($(date +%s) - START) / 60 )) min"
+
+      - name: Package and encrypt
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out"
+          rm -rf "$OUT"; mkdir -p "$OUT"
+          APP=""
+          for d in bazel-bin/Telegram/Telegram.app bazel-out/*/bin/Telegram/Telegram.app; do
+            [ -d "$d" ] && APP="$d" && break
+          done
+          if [ -z "$APP" ]; then
+            IPA="$(ls -t bazel-bin/Telegram/Telegram.ipa bazel-out/*/bin/Telegram/Telegram.ipa 2>/dev/null | head -1)"
+            [ -n "$IPA" ] || { echo "No Telegram.app or Telegram.ipa found"; find -L bazel-out -maxdepth 4 -name 'Telegram.*' 2>/dev/null | head; exit 1; }
+            echo "Extracting $IPA"
+            unzip -q "$IPA" -d "$OUT/ipa"
+            APP="$OUT/ipa/Payload/Telegram.app"
+          fi
+          echo "App: $APP"
+          plutil -p "$APP/Info.plist" | grep -E '"(CFBundleIdentifier|CFBundleShortVersionString|CFBundleVersion|MinimumOSVersion|DTPlatformName|DTSDKName)"'
+          du -sh "$APP"
+          ditto -c -k --keepParent "$APP" "$OUT/app.zip"
+          printf '%s' "$ARTIFACT_KEY" > "$OUT/k"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass file:"$OUT/k" -in "$OUT/app.zip" -out "$OUT/app.zip.enc"
+          rm -f "$OUT/k" "$OUT/app.zip"
+          rm -rf "$OUT/ipa"
+          ls -la "$OUT"
+
+      - name: Upload encrypted app
+        uses: actions/upload-artifact@v5
+        with:
+          name: tunegram-ios-sim-${{ steps.meta.outputs.label }}
+          path: ${{ runner.temp }}/out/app.zip.enc
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Resource log
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/resources.log" 2>/dev/null | tail -60 || true
+          df -h /
+          rm -f "$RUNNER_TEMP/tunegram-configuration.json"
